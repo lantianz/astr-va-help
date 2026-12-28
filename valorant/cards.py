@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass
 from datetime import date
 from io import BytesIO
@@ -11,7 +12,7 @@ from time import monotonic
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
-from PIL import Image, ImageColor, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
 from .client import Skin, client, read_image
 
@@ -23,12 +24,13 @@ IMAGE_SIZE = (444, 151)
 IMAGE_BYTES = 8_000_000
 IMAGE_PIXELS = 12_000_000
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+TIER_URL = "https://valorant-api.com/v1/contenttiers?language=zh-CN"
 TIERS = {
-    "12683d76-48d7-84a3-4e09-6985794f0445": ("精选", "#5A9FE2"),
-    "0cebb8be-46d7-c12a-d306-e9907bfc5a25": ("豪华", "#009587"),
-    "60bca009-4182-7998-dee7-b8a2558dc369": ("卓越", "#D1548D"),
-    "e046854e-406c-37f4-6607-19a9ba8426fc": ("传奇", "#F5955B"),
-    "411e4a55-4e59-7757-41f0-86a53f101bb5": ("终极", "#FAD663"),
+    "12683d76-48d7-84a3-4e09-6985794f0445": ("精选", "#5A9FE233"),
+    "0cebb8be-46d7-c12a-d306-e9907bfc5a25": ("豪华", "#00958733"),
+    "60bca009-4182-7998-dee7-b8a2558dc369": ("卓越", "#D1548D33"),
+    "e046854e-406c-37f4-6607-19a9ba8426fc": ("传奇", "#F5955B33"),
+    "411e4a55-4e59-7757-41f0-86a53f101bb5": ("终极", "#FAD66333"),
 }
 
 
@@ -147,17 +149,29 @@ async def load_tier_icon(session: aiohttp.ClientSession, tier: str):
     _tier_icons[tier] = icon
 
 
+async def refresh_tiers(session: aiohttp.ClientSession):
+    try:
+        async with asyncio.timeout(3):
+            async with session.get(TIER_URL, allow_redirects=False) as response:
+                response.raise_for_status()
+                payload = await response.json()
+        for row in payload["data"]:
+            tier = row["uuid"]
+            color = row["highlightColor"]
+            if tier in TIERS and re.fullmatch(r"[0-9a-fA-F]{8}", color):
+                TIERS[tier] = (TIERS[tier][0], "#" + color.upper())
+    except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError):
+        return
+
+
 async def load_catalog(session: aiohttp.ClientSession) -> dict[str, CatalogSkin]:
     global _catalog, _catalog_refresh_at
     async with _catalog_lock:
         if monotonic() < _catalog_refresh_at:
             return _catalog
         try:
-            async with session.get(CATALOG_URL, allow_redirects=False) as response:
-                if response.status != 200:
-                    raise ValueError("Unexpected skin catalog status")
-                payload = await response.json()
-            catalog = index_catalog(payload["data"])
+            entries, _ = await asyncio.gather(fetch_skins(session), refresh_tiers(session))
+            catalog = index_catalog(entries)
             if not catalog:
                 raise ValueError("Empty skin catalog")
         except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError, AttributeError):
@@ -169,8 +183,12 @@ async def load_catalog(session: aiohttp.ClientSession) -> dict[str, CatalogSkin]
         return _catalog
 
 
-def tint(color: str, strength: float) -> tuple[int, ...]:
-    return tuple(round(255 - (255 - channel) * strength) for channel in ImageColor.getrgb(color))
+async def fetch_skins(session: aiohttp.ClientSession) -> list[dict]:
+    async with session.get(CATALOG_URL, allow_redirects=False) as response:
+        if response.status != 200:
+            raise ValueError("Unexpected skin catalog status")
+        payload = await response.json()
+        return payload["data"]
 
 
 def fit_text(draw: ImageDraw.ImageDraw, value: str, font: ImageFont.FreeTypeFont, width: int) -> str:
@@ -193,7 +211,7 @@ def render(
     height = header_height + rows * tile_height + max(0, rows - 1) * gap + margin
     ink, paper, muted, accent = "#171717", "#FFFFFF", "#595959", "#FF4655"
     canvas = Image.new("RGB", (width, height), "#EAEAEA")
-    draw = ImageDraw.Draw(canvas)
+    draw = ImageDraw.Draw(canvas, "RGBA")
     title = ImageFont.truetype(str(FONT), 62)
     name = ImageFont.truetype(str(FONT), 34)
     price = ImageFont.truetype(str(FONT), 30)
@@ -213,19 +231,19 @@ def render(
         right = x + tile_width
         draw.rounded_rectangle((x, y, right, y + tile_height), radius=22, fill=paper)
         tier = (catalog or {}).get(catalog_name(skin.name), CatalogSkin()).tier
-        background, stripe = "#F0F0F0", "#E5E5E5"
+        background = "#F0F0F0"
         if tier in TIERS:
-            tier_name, color = TIERS[tier]
-            background, stripe = tint(color, 0.20), tint(color, 0.31)
+            tier_name, background = TIERS[tier]
             badge = _tier_icons.get(tier)
             if badge is not None:
                 canvas.paste(badge, (right - 110, y + 264 - badge.height // 2), badge)
             else:
-                draw.ellipse((right - 97, y + 253, right - 75, y + 275), fill=color)
+                draw.ellipse((right - 97, y + 253, right - 75, y + 275), fill=background[:7])
             draw.text((right - 20, y + 264), tier_name, fill=ink, font=detail, anchor="rm")
         draw.rounded_rectangle((x + 12, y + 12, right - 12, y + 185), radius=13, fill=background)
-        for line_x in range(x + 28, right - 16, 23):
-            draw.line((line_x, y + 24, line_x, y + 174), fill=stripe)
+        if not tier:
+            for line_x in range(x + 28, right - 16, 23):
+                draw.line((line_x, y + 24, line_x, y + 174), fill="#E5E5E5")
         if icon is None:
             draw.text((x + tile_width // 2, y + 98), "暂无预览", fill=muted, font=detail, anchor="mm")
         else:
