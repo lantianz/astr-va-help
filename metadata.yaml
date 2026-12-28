@@ -1,7 +1,7 @@
 name: astrbot_plugin_va_help
 display_name: 瓦助手
 desc: 国服无畏契约扫码绑定、每日商店、皮肤监控、图表战报、群友 PK 和 AI 复盘
-version: "v1.0.2"
+version: "v1.0.3"
 author: lantianz
 repo: https://github.com/lantianz/astr-va-help
 astrbot_version: ">=4.20.0,<5"

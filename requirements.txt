@@ -2,5 +2,5 @@ aiohttp>=3.11,<4
 aiosqlite>=0.21,<1
 pydantic>=2.7,<3
 APScheduler>=3.11,<4
-Pillow>=11.2,<13
+Pillow>=11.2,<14
 tzdata
