@@ -1,14 +1,49 @@
+import re
 from io import BytesIO
 
 from PIL import Image, ImageDraw, ImageFont
 
 from .cards import FONT
 from .career import Profile
-from .report import display, wrap_line
+from .report import WRAP_TOKEN, display, wrap_line
 
 WIDTH, LEFT, RIGHT = 1080, 56, 1024
 INK, MUTED, LINE = "#181D22", "#56636C", "#E4E9EB"
 TEAL, CORAL = "#08766C", "#AD443E"
+TAG_PADDING = 10
+
+
+def analysis_lines(paragraph: str, names: list[str], font: ImageFont.FreeTypeFont):
+    width = RIGHT - LEFT
+    if not names:
+        return [[(LEFT, line, False)] for line in wrap_line(paragraph, font, width)]
+    pattern = "|".join(re.escape(name) for name in names)
+    segments = re.split(r"\x60?(" + pattern + r")\x60?", paragraph.strip())
+    lines = []
+    line = []
+    left = LEFT
+    for index, segment in enumerate(segments):
+        tagged = index % 2 == 1
+        padding = TAG_PADDING * 2 if tagged else 0
+        tokens = [segment] if tagged else WRAP_TOKEN.findall(segment)
+        for token in tokens:
+            pieces = wrap_line(token, font, width - padding) if font.getlength(token) + padding > width else [token]
+            for piece in pieces:
+                extent = font.getlength(piece) + padding
+                reserve = 0
+                if tagged and segments[index + 1].startswith(tuple("，。！？；：、）】」》")):
+                    reserve = font.getlength(segments[index + 1][0])
+                if line and left + extent + reserve > RIGHT:
+                    lines.append(line)
+                    line = []
+                    left = LEFT
+                if not line and piece.isspace():
+                    continue
+                line.append((left, piece, tagged))
+                left += extent
+    if line:
+        lines.append(line)
+    return lines
 
 
 def render_report(profile: Profile, stats: dict, analysis: str) -> bytes:
@@ -16,12 +51,13 @@ def render_report(profile: Profile, stats: dict, analysis: str) -> bytes:
     agents = list(stats["agents"].items())[:5]
     maps = list(stats["maps"].items())[:8]
     friends = stats["friends"]
-    paragraphs = [wrap_line(part, fonts[32], RIGHT - LEFT) for part in analysis.splitlines() if part.strip()]
+    names = sorted({friend["name"] for friend in friends if friend["name"]}, key=len, reverse=True)
+    paragraphs = [analysis_lines(part, names, fonts[32]) for part in analysis.splitlines() if part.strip()]
     name_lines = wrap_line(profile.name or "无畏契约", fonts[44], 696)
-    friend_lines = [wrap_line(friend["name"], fonts[28], 350) for friend in friends]
+    friend_lines = [wrap_line(friend["name"], fonts[28], 350 - 2 * TAG_PADDING) for friend in friends]
     height = 940 + len(name_lines) * 60 + (len(agents) + len(maps)) * 62
-    height += sum(26 + len(lines) * 40 for lines in friend_lines)
-    height += sum(20 + len(lines) * 50 for lines in paragraphs) + 640
+    height += sum(24 + len(lines) * 46 for lines in friend_lines)
+    height += sum(20 + len(lines) * 54 for lines in paragraphs) + 640
     height += sum(40 * (len(wrap_line(name, fonts[28], 280)) - 1) for name, _ in agents + maps)
     canvas = Image.new("RGB", (WIDTH, height), "white")
     draw = ImageDraw.Draw(canvas)
@@ -29,6 +65,12 @@ def render_report(profile: Profile, stats: dict, analysis: str) -> bytes:
     def text(left, top, value, size=30, color=INK, align="l", bold=False):
         draw.text((left, top), str(value), font=fonts[size], fill=color,
                   anchor=align + "m", stroke_width=int(bold))
+
+    def name_tag(left, top, name, size):
+        right = left + fonts[size].getlength(name) + 2 * TAG_PADDING
+        half = size // 2 + 6
+        draw.rounded_rectangle((left, top - half, right, top + half), radius=9, fill="#DDF3EF")
+        text(left + TAG_PADDING, top, name, size, "#075F56", bold=True)
 
     def heading(top, title, note=""):
         draw.line((LEFT, top, RIGHT, top), fill=LINE, width=2)
@@ -117,10 +159,10 @@ def render_report(profile: Profile, stats: dict, analysis: str) -> bytes:
         for index, (friend, lines) in enumerate(zip(friends, friend_lines, strict=True), 1):
             text(LEFT, top, index, 25, TEAL, bold=True)
             for offset, line in enumerate(lines):
-                text(105, top + offset * 40, line, 28)
+                name_tag(100, top + offset * 46, line, 28)
             columns(top, (friend["games"], display(friend["ratio"]), display(friend["acs"]),
                           display(friend["headshot"], "%"), display(friend["score"])), positions)
-            top += 26 + len(lines) * 40
+            top += 24 + len(lines) * 46
     else:
         text(LEFT, top, "已获取的记分板中暂无符合条件的好友。", 28, MUTED)
         top += 62
@@ -128,8 +170,12 @@ def render_report(profile: Profile, stats: dict, analysis: str) -> bytes:
         top = heading(top, "AI 战绩分析")
         for lines in paragraphs:
             for line in lines:
-                text(LEFT, top, line, 32)
-                top += 50
+                for left, piece, tagged in line:
+                    if tagged:
+                        name_tag(left, top, piece, 32)
+                    else:
+                        text(left, top, piece, 32)
+                top += 54
             top += 16
     buffer = BytesIO()
     canvas.crop((0, 0, WIDTH, top + 18)).save(buffer, format="PNG")

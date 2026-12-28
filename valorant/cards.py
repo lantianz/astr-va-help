@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import date
 from io import BytesIO
 from pathlib import Path
@@ -10,7 +11,7 @@ from time import monotonic
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 from .client import Skin, client, read_image
 
@@ -22,7 +23,23 @@ IMAGE_SIZE = (444, 151)
 IMAGE_BYTES = 8_000_000
 IMAGE_PIXELS = 12_000_000
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
-_catalog_icons: dict[str, str] = {}
+TIERS = {
+    "12683d76-48d7-84a3-4e09-6985794f0445": ("精选", "#5A9FE2"),
+    "0cebb8be-46d7-c12a-d306-e9907bfc5a25": ("豪华", "#009587"),
+    "60bca009-4182-7998-dee7-b8a2558dc369": ("卓越", "#D1548D"),
+    "e046854e-406c-37f4-6607-19a9ba8426fc": ("传奇", "#F5955B"),
+    "411e4a55-4e59-7757-41f0-86a53f101bb5": ("终极", "#FAD663"),
+}
+
+
+@dataclass(frozen=True)
+class CatalogSkin:
+    icon: str = ""
+    tier: str = ""
+
+
+_catalog: dict[str, CatalogSkin] = {}
+_tier_icons: dict[str, Image.Image | None] = {}
 _catalog_refresh_at = 0.0
 _catalog_lock = asyncio.Lock()
 
@@ -101,39 +118,59 @@ def catalog_name(name: str) -> str:
     return "".join(name.split()).casefold()
 
 
-def index_catalog(entries: list[dict]) -> dict[str, str]:
-    icons: dict[str, str] = {}
-    ambiguous: set[str] = set()
+def index_catalog(entries: list[dict]) -> dict[str, CatalogSkin]:
+    catalog = {}
+    ambiguous = set()
     for entry in entries:
-        name, url = entry.get("displayName"), entry.get("displayIcon")
-        if not isinstance(name, str) or not isinstance(url, str) or not url:
+        name = entry.get("displayName")
+        if not isinstance(name, str) or not name.strip():
             continue
         key = catalog_name(name)
-        if key in icons and icons[key] != url:
+        url = entry.get("displayIcon")
+        tier = entry.get("contentTierUuid")
+        skin = CatalogSkin(url if isinstance(url, str) else "", tier if tier in TIERS else "")
+        if key in catalog and catalog[key] != skin:
             ambiguous.add(key)
-        icons[key] = url
-    return {name: url for name, url in icons.items() if name not in ambiguous}
+        catalog[key] = skin
+    return {name: skin for name, skin in catalog.items() if name not in ambiguous}
 
 
-async def catalog_icons(session: aiohttp.ClientSession) -> dict[str, str]:
-    global _catalog_icons, _catalog_refresh_at
+async def load_tier_icon(session: aiohttp.ClientSession, tier: str):
+    url = f"https://{CATALOG_CDN}/contenttiers/{tier}/displayicon.png"
+    try:
+        async with asyncio.timeout(2):
+            icon = await thumbnail(session, url, from_catalog=True)
+    except TimeoutError:
+        icon = None
+    if icon is not None:
+        icon.thumbnail((34, 34), Image.Resampling.LANCZOS)
+    _tier_icons[tier] = icon
+
+
+async def load_catalog(session: aiohttp.ClientSession) -> dict[str, CatalogSkin]:
+    global _catalog, _catalog_refresh_at
     async with _catalog_lock:
         if monotonic() < _catalog_refresh_at:
-            return _catalog_icons
+            return _catalog
         try:
             async with session.get(CATALOG_URL, allow_redirects=False) as response:
                 if response.status != 200:
                     raise ValueError("Unexpected skin catalog status")
                 payload = await response.json()
-            icons = index_catalog(payload["data"])
-            if not icons:
+            catalog = index_catalog(payload["data"])
+            if not catalog:
                 raise ValueError("Empty skin catalog")
         except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError, AttributeError):
             _catalog_refresh_at = monotonic() + 60
         else:
-            _catalog_icons = icons
+            _catalog = catalog
+            _tier_icons.clear()
             _catalog_refresh_at = monotonic() + 6 * 3600
-        return _catalog_icons
+        return _catalog
+
+
+def tint(color: str, strength: float) -> tuple[int, ...]:
+    return tuple(round(255 - (255 - channel) * strength) for channel in ImageColor.getrgb(color))
 
 
 def fit_text(draw: ImageDraw.ImageDraw, value: str, font: ImageFont.FreeTypeFont, width: int) -> str:
@@ -145,7 +182,10 @@ def fit_text(draw: ImageDraw.ImageDraw, value: str, font: ImageFont.FreeTypeFont
     return label + "…"
 
 
-def render(skins: list[Skin], thumbnails: list[Image.Image | None], shop_date: date, owner: str = "") -> bytes:
+def render(
+    skins: list[Skin], thumbnails: list[Image.Image | None], shop_date: date,
+    owner: str = "", catalog: dict[str, CatalogSkin] | None = None,
+) -> bytes:
     width, margin, gap = 1080, 36, 20
     header_height, tile_height = 188, 296
     tile_width = (width - 2 * margin - gap) // 2
@@ -172,9 +212,20 @@ def render(skins: list[Skin], thumbnails: list[Image.Image | None], shop_date: d
         y = header_height + row * (tile_height + gap)
         right = x + tile_width
         draw.rounded_rectangle((x, y, right, y + tile_height), radius=22, fill=paper)
-        draw.rounded_rectangle((x + 12, y + 12, right - 12, y + 185), radius=13, fill="#F0F0F0")
+        tier = (catalog or {}).get(catalog_name(skin.name), CatalogSkin()).tier
+        background, stripe = "#F0F0F0", "#E5E5E5"
+        if tier in TIERS:
+            tier_name, color = TIERS[tier]
+            background, stripe = tint(color, 0.20), tint(color, 0.31)
+            badge = _tier_icons.get(tier)
+            if badge is not None:
+                canvas.paste(badge, (right - 110, y + 264 - badge.height // 2), badge)
+            else:
+                draw.ellipse((right - 97, y + 253, right - 75, y + 275), fill=color)
+            draw.text((right - 20, y + 264), tier_name, fill=ink, font=detail, anchor="rm")
+        draw.rounded_rectangle((x + 12, y + 12, right - 12, y + 185), radius=13, fill=background)
         for line_x in range(x + 28, right - 16, 23):
-            draw.line((line_x, y + 24, line_x, y + 174), fill="#E5E5E5")
+            draw.line((line_x, y + 24, line_x, y + 174), fill=stripe)
         if icon is None:
             draw.text((x + tile_width // 2, y + 98), "暂无预览", fill=muted, font=detail, anchor="mm")
         else:
@@ -182,7 +233,7 @@ def render(skins: list[Skin], thumbnails: list[Image.Image | None], shop_date: d
         label = fit_text(draw, skin.name, name, tile_width - 42)
         draw.text((x + 21, y + 213), label, fill=ink, font=name, anchor="lm")
         if skin.price:
-            amount = fit_text(draw, skin.price, price, tile_width - 72)
+            amount = fit_text(draw, skin.price, price, tile_width - 166 if tier else tile_width - 72)
             pill_width = int(draw.textlength(amount, font=price)) + 30
             draw.rounded_rectangle((x + 21, y + 245, x + 21 + pill_width, y + 283), radius=12, fill=accent)
             draw.text((x + 36, y + 264), amount, fill=ink, font=price, anchor="lm")
@@ -193,14 +244,16 @@ def render(skins: list[Skin], thumbnails: list[Image.Image | None], shop_date: d
 
 async def shop_card(skins: list[Skin], shop_date: date, owner: str = "") -> bytes:
     async with client(timeout=6) as session:
-        images = await asyncio.gather(*(thumbnail(session, skin.image_url) for skin in skins))
-        missing = [index for index, icon in enumerate(images) if icon is None]
-        if missing:
-            icons = await catalog_icons(session)
-            fallbacks = await asyncio.gather(*(
-                thumbnail(session, icons.get(catalog_name(skins[index].name), ""), from_catalog=True)
-                for index in missing
-            ))
-            for index, icon in zip(missing, fallbacks, strict=True):
-                images[index] = icon
-    return await asyncio.to_thread(render, skins, images, shop_date, owner)
+        catalog, images = await asyncio.gather(
+            load_catalog(session), asyncio.gather(*(thumbnail(session, skin.image_url) for skin in skins)),
+        )
+        entries = [catalog.get(catalog_name(skin.name), CatalogSkin()) for skin in skins]
+        missing = [index for index, icon in enumerate(images) if icon is None and entries[index].icon]
+        tiers = {entry.tier for entry in entries if entry.tier and entry.tier not in _tier_icons}
+        fallbacks, _ = await asyncio.gather(
+            asyncio.gather(*(thumbnail(session, entries[index].icon, from_catalog=True) for index in missing)),
+            asyncio.gather(*(load_tier_icon(session, tier) for tier in tiers)),
+        )
+        for index, icon in zip(missing, fallbacks, strict=True):
+            images[index] = icon
+    return await asyncio.to_thread(render, skins, images, shop_date, owner, catalog)
