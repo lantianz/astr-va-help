@@ -266,25 +266,28 @@ def render(
     backgrounds: dict[str, Image.Image | None] | None = None,
 ) -> bytes:
     width, margin, gap = 1080, 36, 24
-    header_height = 186
+    header_height = 128
     tile_width, tile_height = CARD_SIZE
     height = header_height + len(skins) * tile_height + max(0, len(skins) - 1) * gap + margin
-    ink, paper, accent = "#171717", "#FFFFFF", "#FF4655"
+    ink, paper = "#171717", "#FFFFFF"
     canvas = Image.new("RGB", (width, height), paper)
     draw = ImageDraw.Draw(canvas)
-    title = ImageFont.truetype(str(FONT), 62)
+    title = ImageFont.truetype(str(FONT), 56)
     name = ImageFont.truetype(str(FONT), 40)
     price = ImageFont.truetype(str(FONT), 44)
     detail = ImageFont.truetype(str(FONT), 28)
     subtitle = ImageFont.truetype(str(FONT), 35)
-    draw.rectangle((0, 0, width, 161), fill=ink)
-    draw.rectangle((margin, 28, margin + 36, 33), fill=accent)
-    draw.text((margin + 52, 30), "无畏契约", font=detail, fill="#CDCDCD", anchor="lm")
-    draw.text((margin, 104), "每日商店", font=title, fill=paper, anchor="lm", stroke_width=1)
-    draw.text((width - margin, 48), queried_at.strftime("%Y-%m-%d %H:%M"), font=detail, fill="#CDCDCD", anchor="rm")
+    center_y = header_height // 2
+    timestamp = queried_at.strftime("%Y-%m-%d %H:%M")
+    draw.text((margin, center_y), "每日商店", font=title, fill="#181D22", anchor="lm", stroke_width=1)
+    draw.text((width - margin, center_y), timestamp, font=detail, fill="#56636C", anchor="rm")
     if owner.strip():
-        owner_label = fit_text(draw, owner, subtitle, width - 2 * margin - 316)
-        draw.text((width - margin, 110), owner_label, font=subtitle, fill=accent, anchor="rm")
+        divider = margin + round(draw.textlength("每日商店", font=title)) + 28
+        draw.line((divider, center_y - 18, divider, center_y + 18), fill="#CBD2D8", width=2)
+        owner_x = divider + 28
+        time_x = width - margin - round(draw.textlength(timestamp, font=detail))
+        owner_label = fit_text(draw, owner, subtitle, time_x - owner_x - 32)
+        draw.text((owner_x, center_y), owner_label, font=subtitle, fill="#364553", anchor="lm")
 
     corners = Image.new("L", CARD_SIZE)
     ImageDraw.Draw(corners).rounded_rectangle((0, 0, tile_width - 1, tile_height - 1), radius=32, fill=255)
@@ -336,7 +339,7 @@ def render(
         tile.text((46, middle), label, font=label_font, fill=paper, anchor="lm")
         canvas.paste(card, (margin, top), corners)
     buffer = BytesIO()
-    canvas.save(buffer, format="PNG")
+    canvas.save(buffer, format="JPEG", quality=94, subsampling=0, optimize=True)
     return buffer.getvalue()
 
 
