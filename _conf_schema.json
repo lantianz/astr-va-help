@@ -1,0 +1,13 @@
+{
+  "default_login_mode": {"description": "默认扫码方式", "type": "string", "options": ["qq", "wx"], "default": "qq"},
+  "monitor_time": {"description": "每日商店监控时间（HH:MM）", "type": "string", "default": "08:01"},
+  "timezone": {"description": "监控时区", "type": "string", "default": "Asia/Shanghai"},
+  "semantic": {"description": "识别自然语言请求", "type": "bool", "default": true},
+  "provider": {"description": "语义识别及分析模型 ID，留空使用当前会话模型", "type": "string", "default": "", "_special": "select_provider"},
+  "vision_provider": {"description": "自动识图模型 ID，留空仅用 /瓦 识图 主动调用会话模型", "type": "string", "default": "", "_special": "select_provider"},
+  "model_timeout": {"description": "模型超时秒数", "type": "int", "default": 90},
+  "api_timeout": {"description": "掌瓦查询单次请求超时秒数", "type": "int", "default": 12},
+  "allow_pk": {"description": "允许群内 PK", "type": "bool", "default": true},
+  "login_callback_url": {"description": "QQ 登录回调地址", "type": "string", "default": "http://connect.qq.com"},
+  "login_u1_url": {"description": "QQ 轮询回调地址", "type": "string", "default": "http://connect.qq.com"}
+}
