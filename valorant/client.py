@@ -43,6 +43,9 @@ class Skin:
     name: str
     price: str
     image_url: str
+    background_url: str = ""
+    quality: str = ""
+    likes: str = ""
 
 
 def client(timeout: int = 12) -> aiohttp.ClientSession:
@@ -140,7 +143,14 @@ def parse_shop(result: dict) -> list[Skin]:
     if not isinstance(goods, list):
         raise ValueError("Invalid shop list")
     return [
-        Skin(str(item["goods_name"]), str(item.get("rmb_price") or ""), str(item.get("goods_pic") or ""))
+        Skin(
+            name=str(item["goods_name"]),
+            price=str(item.get("rmb_price") or ""),
+            image_url=str(item.get("goods_pic") or ""),
+            background_url=str(item.get("bg_image") or ""),
+            quality=str(item.get("quality") or "").strip().lower(),
+            likes=str(item["like_num"]).strip() if item.get("like_num") is not None else "",
+        )
         for item in goods if isinstance(item, dict) and item.get("goods_name")
     ]
 

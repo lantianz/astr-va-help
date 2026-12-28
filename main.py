@@ -92,6 +92,7 @@ class VaHelp(Star):
         await self.handle(event, command=False)
 
     async def handle(self, event: AstrMessageEvent, command: bool):
+        queried_at = datetime.now(ZoneInfo("Asia/Shanghai"))
         sender = str(event.get_sender_id() or "")
         if not sender or sender == str(event.get_self_id()):
             return
@@ -134,7 +135,7 @@ class VaHelp(Star):
                     raise ShopError("请选另一位群友 PK。")
             if action in READ_ACTIONS and "@" in arg and not tagged:
                 raise ShopError("未收到群友标识，请使用聊天软件的 @ 功能选择一位成员。")
-            result = await self.dispatch(event, action, arg, owner, target, images)
+            result = await self.dispatch(event, action, arg, owner, target, images, queried_at)
         except LoginExpired:
             result = "掌瓦登录已过期，请账号本人私聊机器人重新扫码绑定。"
         except ShopError as error:
@@ -146,7 +147,7 @@ class VaHelp(Star):
         if result:
             await event.send(MessageChain().message(result))
 
-    async def dispatch(self, event, action, arg, owner, target, images):
+    async def dispatch(self, event, action, arg, owner, target, images, queried_at):
         if action == "帮助":
             return HELP
         if action == "识图":
@@ -164,7 +165,7 @@ class VaHelp(Star):
             origin = event.unified_msg_origin if event.is_private_chat() else ""
             return await self.monitor.handle(owner, arg, origin)
         if action == "商店" and not arg:
-            return await self.shop(event, target, target != owner)
+            return await self.shop(event, target, target != owner, queried_at)
         if action in {"战绩", "锐评", "同步", "状态", "pk", "开一局"}:
             if action in {"状态", "同步", "开一局"} and arg:
                 return HELP
@@ -248,7 +249,7 @@ class VaHelp(Star):
             await self.accounts.save(owner, account)
             return result
 
-    async def shop(self, event, target, other):
+    async def shop(self, event, target, other, queried_at: datetime):
         account = await self.accounts.require(target, other, shop=True)
         skins = await fetch_shop(account.credentials, self.timeout)
         if not skins:
@@ -261,14 +262,13 @@ class VaHelp(Star):
                     name = profile.name
             except Exception as error:
                 logger.info("商店角色名暂不可用（%s）", type(error).__name__)
-        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
         try:
-            image = await shop_card(skins, today, name)
+            image = await shop_card(skins, queried_at, name)
         except Exception as error:
             logger.warning("商店图片生成失败（%s）", type(error).__name__)
             image = b""
         await self.accounts.validate(target, account, other, shop=True)
-        await send_card(event, image, f"{today} 每日商店  {name}\n{skin_list(skins)}")
+        await send_card(event, image, f"{queried_at:%Y-%m-%d %H:%M} 每日商店  {name}\n{skin_list(skins)}")
 
     async def career(self, event, action, target, other, count):
         account = await self.accounts.require(target, other)

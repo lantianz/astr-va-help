@@ -5,14 +5,14 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
 
 from .client import Skin, client, read_image
 
@@ -20,7 +20,10 @@ FONT = Path(__file__).resolve().parent.parent / "assets" / "NotoSansSC-Regular.t
 CDN_DOMAINS = {"qq.com", "gtimg.cn", "gtimg.com", "qpic.cn", "idqqimg.com"}
 CATALOG_URL = "https://valorant-api.com/v1/weapons/skins?language=zh-CN"
 CATALOG_CDN = "media.valorant-api.com"
-IMAGE_SIZE = (444, 151)
+CARD_SIZE = (1008, 366)
+IMAGE_SIZE = (680, 220)
+FOOTER = 278
+VP_ICON = f"https://{CATALOG_CDN}/currencies/85ad13f7-3d1b-5128-9eb2-7cd8ee0b5741/displayicon.png"
 IMAGE_BYTES = 8_000_000
 IMAGE_PIXELS = 12_000_000
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
@@ -32,6 +35,18 @@ TIERS = {
     "e046854e-406c-37f4-6607-19a9ba8426fc": ("传奇", "#F5955B33"),
     "411e4a55-4e59-7757-41f0-86a53f101bb5": ("终极", "#FAD66333"),
 }
+QUALITY_TIERS = {
+    "blue": "12683d76-48d7-84a3-4e09-6985794f0445",
+    "green": "0cebb8be-46d7-c12a-d306-e9907bfc5a25",
+    "purple": "60bca009-4182-7998-dee7-b8a2558dc369",
+    "orange": "e046854e-406c-37f4-6607-19a9ba8426fc",
+    "yellow": "411e4a55-4e59-7757-41f0-86a53f101bb5",
+}
+REFERENCE_GRADIENTS = {
+    QUALITY_TIERS["blue"]: ("#313C49", "#435E71"),
+    QUALITY_TIERS["purple"]: ("#423448", "#684B73"),
+    QUALITY_TIERS["orange"]: ("#483D34", "#775C3E"),
+}
 
 
 @dataclass(frozen=True)
@@ -41,7 +56,7 @@ class CatalogSkin:
 
 
 _catalog: dict[str, CatalogSkin] = {}
-_tier_icons: dict[str, Image.Image | None] = {}
+_symbols: dict[str, Image.Image | None] = {}
 _catalog_refresh_at = 0.0
 _catalog_lock = asyncio.Lock()
 
@@ -78,7 +93,7 @@ async def download_image(session: aiohttp.ClientSession, url: str, *, from_catal
     return b""
 
 
-def prepare_icon(data: bytes) -> Image.Image | None:
+def prepare_icon(data: bytes, background: bool = False) -> Image.Image | None:
     if not data:
         return None
     try:
@@ -89,6 +104,8 @@ def prepare_icon(data: bytes) -> Image.Image | None:
         bounds = icon.getbbox()
         if not bounds:
             return None
+        if background:
+            return icon.resize(CARD_SIZE, Image.Resampling.LANCZOS)
         icon = icon.crop(bounds)
         icon.thumbnail(IMAGE_SIZE, Image.Resampling.LANCZOS)
         return icon
@@ -97,13 +114,13 @@ def prepare_icon(data: bytes) -> Image.Image | None:
 
 
 async def thumbnail(
-    session: aiohttp.ClientSession, url: str, *, from_catalog: bool = False
+    session: aiohttp.ClientSession, url: str, *, from_catalog: bool = False, background: bool = False
 ) -> Image.Image | None:
     for attempt in range(2):
         try:
             async with asyncio.timeout(6):
                 data = await download_image(session, url, from_catalog=from_catalog)
-            return await asyncio.to_thread(prepare_icon, data)
+            return await asyncio.to_thread(prepare_icon, data, background)
         except aiohttp.ClientResponseError as error:
             if error.status and error.status not in {408, 429} and error.status < 500:
                 return None
@@ -137,16 +154,14 @@ def index_catalog(entries: list[dict]) -> dict[str, CatalogSkin]:
     return {name: skin for name, skin in catalog.items() if name not in ambiguous}
 
 
-async def load_tier_icon(session: aiohttp.ClientSession, tier: str):
-    url = f"https://{CATALOG_CDN}/contenttiers/{tier}/displayicon.png"
+async def load_symbol(session: aiohttp.ClientSession, key: str):
+    url = VP_ICON if key == "vp" else f"https://{CATALOG_CDN}/contenttiers/{key}/displayicon.png"
     try:
         async with asyncio.timeout(2):
             icon = await thumbnail(session, url, from_catalog=True)
     except TimeoutError:
         icon = None
-    if icon is not None:
-        icon.thumbnail((34, 34), Image.Resampling.LANCZOS)
-    _tier_icons[tier] = icon
+    _symbols[key] = icon
 
 
 async def refresh_tiers(session: aiohttp.ClientSession):
@@ -178,7 +193,7 @@ async def load_catalog(session: aiohttp.ClientSession) -> dict[str, CatalogSkin]
             _catalog_refresh_at = monotonic() + 60
         else:
             _catalog = catalog
-            _tier_icons.clear()
+            _symbols.clear()
             _catalog_refresh_at = monotonic() + 6 * 3600
         return _catalog
 
@@ -200,78 +215,147 @@ def fit_text(draw: ImageDraw.ImageDraw, value: str, font: ImageFont.FreeTypeFont
     return label + "…"
 
 
+def wanted_label(value: str) -> str:
+    value = value.removesuffix("人想要").strip()
+    if not re.fullmatch(r"[0-9]{1,12}(?:\.\d+)?万?", value):
+        return ""
+    if not value.endswith("万") and float(value) >= 10000:
+        value = f"{float(value) / 10000:.1f}".removesuffix(".0") + "万"
+    return f"{value}人想要"
+
+
+def card_background(tier: str) -> Image.Image:
+    width, height = CARD_SIZE
+    card = Image.new("RGB", CARD_SIZE, "#272A31")
+    badge = _symbols.get(tier)
+    if tier in TIERS:
+        tier_name, color = TIERS[tier]
+        red, green, blue, alpha = ImageColor.getrgb(color)
+        if tier in REFERENCE_GRADIENTS:
+            start, end = REFERENCE_GRADIENTS[tier]
+            card = Image.new("RGB", CARD_SIZE, start)
+            tint = Image.new("RGB", CARD_SIZE, end)
+        else:
+            tint = Image.new("RGB", CARD_SIZE, (red, green, blue))
+            card = Image.blend(card, tint, alpha / 255)
+            tint = Image.blend(card, tint, alpha / 255)
+        gradient = Image.linear_gradient("L").point(lambda value: 255 * (value / 255) ** 3)
+        card.paste(tint, mask=gradient.resize(CARD_SIZE))
+        if badge is not None:
+            watermark = ImageOps.contain(badge, (470, 470), Image.Resampling.LANCZOS)
+            mask = watermark.getchannel("A").point(lambda value: value * alpha // 255)
+            card.paste(watermark, (-54, 59), mask)
+            symbol = ImageOps.contain(badge, (48, 48), Image.Resampling.LANCZOS)
+            card.paste(symbol, (width - 120, 20), symbol)
+        else:
+            font = ImageFont.truetype(str(FONT), 28)
+            ImageDraw.Draw(card).text((width - 36, 42), tier_name, font=font, fill="white", anchor="rm")
+    draw = ImageDraw.Draw(card, "RGBA")
+    for start in range(-height, width + height, 145):
+        for offset in (-height, height):
+            draw.line((start, 0, start + offset, height), fill=(255, 255, 255, 6), width=2)
+    draw.rectangle((0, FOOTER, width, height), fill=(255, 255, 255, 24))
+    if tier in TIERS:
+        draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=32, outline=color[:7], width=2)
+    return card
+
+
 def render(
-    skins: list[Skin], thumbnails: list[Image.Image | None], shop_date: date,
+    skins: list[Skin], thumbnails: list[Image.Image | None], queried_at: datetime,
     owner: str = "", catalog: dict[str, CatalogSkin] | None = None,
+    backgrounds: dict[str, Image.Image | None] | None = None,
 ) -> bytes:
-    width, margin, gap = 1080, 36, 20
-    header_height, tile_height = 188, 296
-    tile_width = (width - 2 * margin - gap) // 2
-    rows = (len(skins) + 1) // 2
-    height = header_height + rows * tile_height + max(0, rows - 1) * gap + margin
-    ink, paper, muted, accent = "#171717", "#FFFFFF", "#595959", "#FF4655"
-    canvas = Image.new("RGB", (width, height), "#EAEAEA")
-    draw = ImageDraw.Draw(canvas, "RGBA")
+    width, margin, gap = 1080, 36, 24
+    header_height = 186
+    tile_width, tile_height = CARD_SIZE
+    height = header_height + len(skins) * tile_height + max(0, len(skins) - 1) * gap + margin
+    ink, paper, accent = "#171717", "#FFFFFF", "#FF4655"
+    canvas = Image.new("RGB", (width, height), paper)
+    draw = ImageDraw.Draw(canvas)
     title = ImageFont.truetype(str(FONT), 62)
-    name = ImageFont.truetype(str(FONT), 34)
-    price = ImageFont.truetype(str(FONT), 30)
-    detail = ImageFont.truetype(str(FONT), 24)
+    name = ImageFont.truetype(str(FONT), 40)
+    price = ImageFont.truetype(str(FONT), 44)
+    detail = ImageFont.truetype(str(FONT), 28)
+    subtitle = ImageFont.truetype(str(FONT), 35)
     draw.rectangle((0, 0, width, 161), fill=ink)
     draw.rectangle((margin, 28, margin + 36, 33), fill=accent)
     draw.text((margin + 52, 30), "无畏契约", font=detail, fill="#CDCDCD", anchor="lm")
     draw.text((margin, 104), "每日商店", font=title, fill=paper, anchor="lm", stroke_width=1)
-    draw.text((width - margin, 54), shop_date.isoformat(), font=detail, fill="#CDCDCD", anchor="rm")
+    draw.text((width - margin, 48), queried_at.strftime("%Y-%m-%d %H:%M"), font=detail, fill="#CDCDCD", anchor="rm")
     if owner.strip():
-        owner_label = fit_text(draw, owner, name, width - 2 * margin - 316)
-        draw.text((width - margin, 110), owner_label, font=name, fill=accent, anchor="rm")
+        owner_label = fit_text(draw, owner, subtitle, width - 2 * margin - 316)
+        draw.text((width - margin, 110), owner_label, font=subtitle, fill=accent, anchor="rm")
+
+    corners = Image.new("L", CARD_SIZE)
+    ImageDraw.Draw(corners).rounded_rectangle((0, 0, tile_width - 1, tile_height - 1), radius=32, fill=255)
+    points = _symbols.get("vp")
+    if points is not None:
+        points = ImageOps.contain(points, (42, 42), Image.Resampling.LANCZOS)
     for index, (skin, icon) in enumerate(zip(skins, thumbnails, strict=True)):
-        row, column = divmod(index, 2)
-        x = margin + column * (tile_width + gap)
-        y = header_height + row * (tile_height + gap)
-        right = x + tile_width
-        draw.rounded_rectangle((x, y, right, y + tile_height), radius=22, fill=paper)
-        tier = (catalog or {}).get(catalog_name(skin.name), CatalogSkin()).tier
-        background = "#F0F0F0"
-        if tier in TIERS:
-            tier_name, background = TIERS[tier]
-            badge = _tier_icons.get(tier)
-            if badge is not None:
-                canvas.paste(badge, (right - 110, y + 264 - badge.height // 2), badge)
-            else:
-                draw.ellipse((right - 97, y + 253, right - 75, y + 275), fill=background[:7])
-            draw.text((right - 20, y + 264), tier_name, fill=ink, font=detail, anchor="rm")
-        draw.rounded_rectangle((x + 12, y + 12, right - 12, y + 185), radius=13, fill=background)
-        if not tier:
-            for line_x in range(x + 28, right - 16, 23):
-                draw.line((line_x, y + 24, line_x, y + 174), fill="#E5E5E5")
-        if icon is None:
-            draw.text((x + tile_width // 2, y + 98), "暂无预览", fill=muted, font=detail, anchor="mm")
+        top = header_height + index * (tile_height + gap)
+        entry = (catalog or {}).get(catalog_name(skin.name), CatalogSkin())
+        tier = QUALITY_TIERS.get(skin.quality, entry.tier)
+        background = (backgrounds or {}).get(skin.background_url)
+        if background is None:
+            card = card_background(tier)
         else:
-            canvas.paste(icon, (x + (tile_width - icon.width) // 2, y + 98 - icon.height // 2), icon)
-        label = fit_text(draw, skin.name, name, tile_width - 42)
-        draw.text((x + 21, y + 213), label, fill=ink, font=name, anchor="lm")
+            card = Image.new("RGB", CARD_SIZE, ink)
+            card.paste(background, mask=background)
+            footer = card.crop((0, FOOTER, tile_width, tile_height)).convert("L")
+            if footer.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0)) > 115:
+                ImageDraw.Draw(card, "RGBA").rectangle((0, 0, tile_width, tile_height), fill=(0, 0, 0, 145))
+        tile = ImageDraw.Draw(card)
+        if icon is None:
+            tile.text((tile_width // 2, FOOTER // 2), "暂无预览", fill=paper, font=subtitle, anchor="mm")
+        else:
+            weapon = ImageOps.contain(icon, IMAGE_SIZE, Image.Resampling.LANCZOS)
+            card.paste(weapon, ((tile_width - weapon.width) // 2, 158 - weapon.height // 2), weapon)
+        middle = (FOOTER + tile_height) // 2
+        end = tile_width - 32
         if skin.price:
-            amount = fit_text(draw, skin.price, price, tile_width - 166 if tier else tile_width - 72)
-            pill_width = int(draw.textlength(amount, font=price)) + 30
-            draw.rounded_rectangle((x + 21, y + 245, x + 21 + pill_width, y + 283), radius=12, fill=accent)
-            draw.text((x + 36, y + 264), amount, fill=ink, font=price, anchor="lm")
+            amount = fit_text(tile, skin.price, price, 204)
+            tile.text((end, middle), amount, font=price, fill=paper, anchor="rm")
+            end -= round(tile.textlength(amount, font=price)) + 12
+            if points is not None:
+                card.paste(points, (end - points.width, middle - points.height // 2), points)
+                end -= points.width
+            else:
+                tile.text((end, middle), "VP", font=detail, fill=paper, anchor="rm")
+                end -= 44
+        wanted = wanted_label(skin.likes)
+        if wanted:
+            center = min(604, end - 32 - round(tile.textlength(wanted, font=subtitle) / 2))
+            tile.text((center, middle), wanted, font=subtitle, fill=paper, anchor="mm")
+            end = center - round(tile.textlength(wanted, font=subtitle) / 2)
+        available = end - 76
+        name_width = tile.textlength(" ".join(skin.name.split()), font=name)
+        label_font = name
+        if name_width > available:
+            label_font = name.font_variant(size=max(30, int(name.size * available / name_width)))
+        label = fit_text(tile, skin.name, label_font, available)
+        tile.text((46, middle), label, font=label_font, fill=paper, anchor="lm")
+        canvas.paste(card, (margin, top), corners)
     buffer = BytesIO()
     canvas.save(buffer, format="PNG")
     return buffer.getvalue()
 
 
-async def shop_card(skins: list[Skin], shop_date: date, owner: str = "") -> bytes:
+async def shop_card(skins: list[Skin], queried_at: datetime, owner: str = "") -> bytes:
+    urls = list(dict.fromkeys(skin.background_url for skin in skins if skin.background_url))
     async with client(timeout=6) as session:
-        catalog, images = await asyncio.gather(
+        catalog, images, backgrounds = await asyncio.gather(
             load_catalog(session), asyncio.gather(*(thumbnail(session, skin.image_url) for skin in skins)),
+            asyncio.gather(*(thumbnail(session, url, background=True) for url in urls)),
         )
         entries = [catalog.get(catalog_name(skin.name), CatalogSkin()) for skin in skins]
         missing = [index for index, icon in enumerate(images) if icon is None and entries[index].icon]
-        tiers = {entry.tier for entry in entries if entry.tier and entry.tier not in _tier_icons}
+        symbols = {QUALITY_TIERS.get(skin.quality, entry.tier) for skin, entry in zip(skins, entries, strict=True)}
+        symbols.add("vp")
         fallbacks, _ = await asyncio.gather(
             asyncio.gather(*(thumbnail(session, entries[index].icon, from_catalog=True) for index in missing)),
-            asyncio.gather(*(load_tier_icon(session, tier) for tier in tiers)),
+            asyncio.gather(*(load_symbol(session, key) for key in symbols if key and key not in _symbols)),
         )
         for index, icon in zip(missing, fallbacks, strict=True):
             images[index] = icon
-    return await asyncio.to_thread(render, skins, images, shop_date, owner, catalog)
+    by_url = dict(zip(urls, backgrounds, strict=True))
+    return await asyncio.to_thread(render, skins, images, queried_at, owner, catalog, by_url)
