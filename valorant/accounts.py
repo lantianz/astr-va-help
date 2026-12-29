@@ -49,6 +49,7 @@ class Accounts:
         await self.db.executescript("""
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS shop_flip_disabled (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS members (
                 room TEXT, account TEXT REFERENCES accounts(id) ON DELETE CASCADE,
                 PRIMARY KEY (room, account)
@@ -80,7 +81,18 @@ class Accounts:
         )
 
     async def delete(self, key: str):
+        await self.set_shop_flip(key, True)
         await self.db.execute("DELETE FROM accounts WHERE id=?", (key,))
+
+    async def shop_flip(self, key: str) -> bool:
+        rows = await self.db.execute_fetchall("SELECT 1 FROM shop_flip_disabled WHERE id=?", (key,))
+        return not rows
+
+    async def set_shop_flip(self, key: str, enabled: bool):
+        if enabled:
+            await self.db.execute("DELETE FROM shop_flip_disabled WHERE id=?", (key,))
+        else:
+            await self.db.execute("INSERT OR IGNORE INTO shop_flip_disabled (id) VALUES (?)", (key,))
 
     async def remember_member(self, room: str, key: str):
         await self.db.execute(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,11 +17,14 @@ from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
 
 from .client import Skin, client, read_image
 
-FONT = Path(__file__).resolve().parent.parent / "assets" / "NotoSansSC-Regular.ttf"
+ASSETS = Path(__file__).resolve().parent.parent / "assets"
+FONT = ASSETS / "NotoSansSC-Regular.ttf"
+CARD_BACK = ASSETS / "shop-back.png"
 CDN_DOMAINS = {"qq.com", "gtimg.cn", "gtimg.com", "qpic.cn", "idqqimg.com"}
 CATALOG_URL = "https://valorant-api.com/v1/weapons/skins?language=zh-CN"
 CATALOG_CDN = "media.valorant-api.com"
 CARD_SIZE = (1008, 366)
+HEADER_HEIGHT, MARGIN, GAP = 128, 36, 24
 IMAGE_SIZE = (680, 220)
 FOOTER = 278
 VP_ICON = f"https://{CATALOG_CDN}/currencies/85ad13f7-3d1b-5128-9eb2-7cd8ee0b5741/displayicon.png"
@@ -260,15 +264,38 @@ def card_background(tier: str) -> Image.Image:
     return card
 
 
+def encode_shop(canvas: Image.Image, count: int, flip: bool) -> bytes:
+    if flip and count:
+        try:
+            with Image.open(CARD_BACK) as source:
+                back = source.convert("RGB").resize(CARD_SIZE, Image.Resampling.LANCZOS)
+            cover = Image.new("RGB", canvas.size, "white")
+            cover.paste(canvas.crop((0, 0, canvas.width, HEADER_HEIGHT)))
+            for index in range(count):
+                top = HEADER_HEIGHT + index * (CARD_SIZE[1] + GAP)
+                cover.paste(back, (MARGIN, top))
+            # 静态缩略图读取首帧，支持 APNG 的查看器播放一次后停在商品页。
+            buffer = BytesIO()
+            cover.save(
+                buffer, format="PNG", save_all=True, append_images=[canvas],
+                duration=[120, 30000], loop=1,
+            )
+            return buffer.getvalue()
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            logging.getLogger(__name__).warning("翻牌生成失败，改发静态商店图（%s）", type(error).__name__)
+    buffer = BytesIO()
+    canvas.save(buffer, format="JPEG", quality=94, subsampling=0, optimize=True)
+    return buffer.getvalue()
+
+
 def render(
     skins: list[Skin], thumbnails: list[Image.Image | None], queried_at: datetime,
     owner: str = "", catalog: dict[str, CatalogSkin] | None = None,
-    backgrounds: dict[str, Image.Image | None] | None = None,
+    backgrounds: dict[str, Image.Image | None] | None = None, *, flip: bool = True,
 ) -> bytes:
-    width, margin, gap = 1080, 36, 24
-    header_height = 128
+    width = CARD_SIZE[0] + 2 * MARGIN
     tile_width, tile_height = CARD_SIZE
-    height = header_height + len(skins) * tile_height + max(0, len(skins) - 1) * gap + margin
+    height = HEADER_HEIGHT + len(skins) * tile_height + max(0, len(skins) - 1) * GAP + MARGIN
     ink, paper = "#171717", "#FFFFFF"
     canvas = Image.new("RGB", (width, height), paper)
     draw = ImageDraw.Draw(canvas)
@@ -277,15 +304,15 @@ def render(
     price = ImageFont.truetype(str(FONT), 44)
     detail = ImageFont.truetype(str(FONT), 28)
     subtitle = ImageFont.truetype(str(FONT), 35)
-    center_y = header_height // 2
+    center_y = HEADER_HEIGHT // 2
     timestamp = queried_at.strftime("%Y-%m-%d %H:%M")
-    draw.text((margin, center_y), "每日商店", font=title, fill="#181D22", anchor="lm", stroke_width=1)
-    draw.text((width - margin, center_y), timestamp, font=detail, fill="#56636C", anchor="rm")
+    draw.text((MARGIN, center_y), "每日商店", font=title, fill="#181D22", anchor="lm", stroke_width=1)
+    draw.text((width - MARGIN, center_y), timestamp, font=detail, fill="#56636C", anchor="rm")
     if owner.strip():
-        divider = margin + round(draw.textlength("每日商店", font=title)) + 28
+        divider = MARGIN + round(draw.textlength("每日商店", font=title)) + 28
         draw.line((divider, center_y - 18, divider, center_y + 18), fill="#CBD2D8", width=2)
         owner_x = divider + 28
-        time_x = width - margin - round(draw.textlength(timestamp, font=detail))
+        time_x = width - MARGIN - round(draw.textlength(timestamp, font=detail))
         owner_label = fit_text(draw, owner, subtitle, time_x - owner_x - 32)
         draw.text((owner_x, center_y), owner_label, font=subtitle, fill="#364553", anchor="lm")
 
@@ -295,7 +322,7 @@ def render(
     if points is not None:
         points = ImageOps.contain(points, (42, 42), Image.Resampling.LANCZOS)
     for index, (skin, icon) in enumerate(zip(skins, thumbnails, strict=True)):
-        top = header_height + index * (tile_height + gap)
+        top = HEADER_HEIGHT + index * (tile_height + GAP)
         entry = (catalog or {}).get(catalog_name(skin.name), CatalogSkin())
         tier = QUALITY_TIERS.get(skin.quality, entry.tier)
         background = (backgrounds or {}).get(skin.background_url)
@@ -337,13 +364,11 @@ def render(
             label_font = name.font_variant(size=max(30, int(name.size * available / name_width)))
         label = fit_text(tile, skin.name, label_font, available)
         tile.text((46, middle), label, font=label_font, fill=paper, anchor="lm")
-        canvas.paste(card, (margin, top), corners)
-    buffer = BytesIO()
-    canvas.save(buffer, format="JPEG", quality=94, subsampling=0, optimize=True)
-    return buffer.getvalue()
+        canvas.paste(card, (MARGIN, top), corners)
+    return encode_shop(canvas, len(skins), flip)
 
 
-async def shop_card(skins: list[Skin], queried_at: datetime, owner: str = "") -> bytes:
+async def shop_card(skins: list[Skin], queried_at: datetime, owner: str = "", *, flip: bool = True) -> bytes:
     urls = list(dict.fromkeys(skin.background_url for skin in skins if skin.background_url))
     async with client(timeout=6) as session:
         catalog, images, backgrounds = await asyncio.gather(
@@ -361,4 +386,4 @@ async def shop_card(skins: list[Skin], queried_at: datetime, owner: str = "") ->
         for index, icon in zip(missing, fallbacks, strict=True):
             images[index] = icon
     by_url = dict(zip(urls, backgrounds, strict=True))
-    return await asyncio.to_thread(render, skins, images, queried_at, owner, catalog, by_url)
+    return await asyncio.to_thread(render, skins, images, queried_at, owner, catalog, by_url, flip=flip)
