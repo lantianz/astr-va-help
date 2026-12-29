@@ -158,23 +158,14 @@ class VaHelp(Star):
             async with self.accounts.lock:
                 self.logins.pop(owner, None)
                 await self.accounts.delete(owner)
-            return "已清除本人绑定、昵称、共享、翻牌和监控设置。"
-        if action == "翻牌":
-            if not arg:
-                state = "开" if await self.accounts.shop_flip(owner) else "关"
-                return f"当前商店翻牌：{state}。发送 /瓦 翻牌 开 或 /瓦 翻牌 关 切换。"
-            if arg not in {"开", "关"}:
-                return "用法：/瓦 翻牌 开 或 /瓦 翻牌 关"
-            async with self.accounts.lock:
-                await self.accounts.set_shop_flip(owner, arg == "开")
-            return "商店翻牌已开启，点开图片查看商品。" if arg == "开" else "商店翻牌已关闭，直接显示商品。"
+            return "已清除本人绑定、昵称、共享和监控设置。"
         if action in {"共享", "昵称"}:
             return await self.settings(owner, action, arg)
         if action == "监控":
             origin = event.unified_msg_origin if event.is_private_chat() else ""
             return await self.monitor.handle(owner, arg, origin)
         if action == "商店" and not arg:
-            return await self.shop(event, target, owner, queried_at)
+            return await self.shop(event, target, target != owner, queried_at)
         if action in {"战绩", "锐评", "同步", "状态", "pk", "开一局"}:
             if action in {"状态", "同步", "开一局"} and arg:
                 return HELP
@@ -258,10 +249,8 @@ class VaHelp(Star):
             await self.accounts.save(owner, account)
             return result
 
-    async def shop(self, event, target, owner, queried_at: datetime):
-        other = target != owner
+    async def shop(self, event, target, other, queried_at: datetime):
         account = await self.accounts.require(target, other, shop=True)
-        flip = await self.accounts.shop_flip(owner)
         skins = await fetch_shop(account.credentials, self.timeout)
         if not skins:
             return "今日商店暂无商品。"
@@ -274,7 +263,7 @@ class VaHelp(Star):
             except Exception as error:
                 logger.info("商店角色名暂不可用（%s）", type(error).__name__)
         try:
-            image = await shop_card(skins, queried_at, name, flip=flip)
+            image = await shop_card(skins, queried_at, name)
         except Exception as error:
             logger.warning("商店图片生成失败（%s）", type(error).__name__)
             image = b""
