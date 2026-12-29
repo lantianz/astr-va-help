@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+from collections.abc import Callable, Coroutine
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -18,6 +19,7 @@ from .client import Credentials, LoginExpired, ShopError, Skin, fetch_shop
 
 NEED_LOGIN = "请先私聊机器人发送 /瓦 绑定，微信区使用 /瓦 绑定微信。"
 MONITOR_HELP = "/瓦 监控 添加或删除 皮肤名\n/瓦 监控 列表、查询、开启或关闭"
+DAILY_SHOP_ZONE = ZoneInfo("Asia/Shanghai")
 
 
 def identity(*parts: str) -> str:
@@ -32,6 +34,7 @@ class Account(BaseModel):
     share_shop: bool = True
     watchlist: list[str] = Field(default_factory=list)
     notify: str = ""
+    daily_shop_origin: str = ""
 
     def check(self, other: bool, shop: bool = False) -> None:
         if other and not (self.share_shop if shop else self.share_career):
@@ -102,6 +105,12 @@ class Accounts:
         rows = await self.db.execute_fetchall("SELECT id FROM accounts WHERE json_extract(data, '$.notify') != ''")
         return [row[0] for row in rows]
 
+    async def daily_shop_subscribers(self) -> list[str]:
+        rows = await self.db.execute_fetchall(
+            "SELECT id FROM accounts WHERE json_extract(data, '$.daily_shop_origin') != ''"
+        )
+        return [row[0] for row in rows]
+
 
 def skin_list(skins: list[Skin]) -> str:
     return "\n".join(f"• {skin.name}  {skin.price}".rstrip() for skin in skins)
@@ -126,17 +135,21 @@ class Monitor:
         self.zone = config.get("timezone", "Asia/Shanghai")
         self.scheduler = None
 
-    def start(self):
+    def start(self, push_daily_shops: Callable[[], Coroutine[None, None, None]]):
+        self.scheduler = AsyncIOScheduler(timezone=DAILY_SHOP_ZONE)
+        self.scheduler.add_job(push_daily_shops, "cron", hour=8, minute=1, misfire_grace_time=60)
         try:
             if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", self.time):
                 raise ValueError
             timezone = ZoneInfo(self.zone)
         except (TypeError, ValueError, ZoneInfoNotFoundError):
             logger.warning("瓦助手监控时间或时区有误，请检查插件配置。")
-            return
-        hour, minute = map(int, self.time.split(":"))
-        self.scheduler = AsyncIOScheduler(timezone=timezone)
-        self.scheduler.add_job(self.run, "cron", hour=hour, minute=minute, misfire_grace_time=300)
+        else:
+            hour, minute = map(int, self.time.split(":"))
+            self.scheduler.add_job(
+                self.run, "cron", id="skin_monitor", hour=hour, minute=minute,
+                timezone=timezone, misfire_grace_time=300,
+            )
         self.scheduler.start()
 
     async def run(self):
@@ -193,7 +206,7 @@ class Monitor:
             elif action in {"开启", "关闭"} and not item:
                 if action == "开启" and not private_origin:
                     return "请私聊机器人发送 /瓦 监控 开启，通知会发到该私聊。"
-                if action == "开启" and not self.scheduler:
+                if action == "开启" and (not self.scheduler or not self.scheduler.get_job("skin_monitor")):
                     return "监控时间或时区有误，请联系管理员。"
                 account.notify = private_origin if action == "开启" else ""
                 result = f"自动监控已{action}。"

@@ -3,36 +3,38 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Awaitable, Callable
 from datetime import datetime
-from zoneinfo import ZoneInfo
+from functools import partial
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import Image
 from astrbot.api.star import Context, Star, StarTools
 
-from .valorant.accounts import Account, Accounts, Monitor, identity, skin_list
+from .valorant.accounts import DAILY_SHOP_ZONE, Account, Accounts, Monitor, identity, skin_list
 from .valorant.assistant import Assistant, comparison, simulate
 from .valorant.cards import shop_card
 from .valorant.career import DEFAULT_MATCHES, MAX_MATCHES, load_career, summarize
 from .valorant.chart import render_report
-from .valorant.client import LoginExpired, ShopError, client, fetch_shop
+from .valorant.client import LoginExpired, ShopError, Skin, client, fetch_shop
 from .valorant.intent import COMMANDS, HELP, Conversation, bot_identity, mentions, parse_command, plain_text
 from .valorant.login import LOGIN_MODES, QQ_CALLBACK, QR_SECONDS, QQLogin, WeChatLogin
 from .valorant.report import compact_summary, profile_status, report_text
 
 READ_ACTIONS = {"状态", "战绩", "锐评", "商店", "pk"}
-PRIVATE_ACTIONS = {"绑定", "同步", "解绑", "共享"}
+PRIVATE_ACTIONS = {"绑定", "同步", "解绑", "共享", "商店推送"}
 
 
-async def send_card(event: AstrMessageEvent, image: bytes, fallback: str):
+async def send_card(send: Callable[[MessageChain], Awaitable[bool | None]], image: bytes, fallback: str):
     if image:
         try:
-            await event.send(MessageChain([Image.fromBytes(image)]))
-            return
+            if await send(MessageChain([Image.fromBytes(image)])) is not False:
+                return
         except Exception as error:
             logger.warning("瓦助手图片发送失败（%s）", type(error).__name__)
-    await event.send(MessageChain().message(fallback))
+    if await send(MessageChain().message(fallback)) is False:
+        logger.warning("瓦助手消息发送失败，未找到对应的消息平台。")
 
 
 class VaHelp(Star):
@@ -48,7 +50,7 @@ class VaHelp(Star):
 
     async def initialize(self):
         await self.accounts.open()
-        self.monitor.start()
+        self.monitor.start(self.push_daily_shops)
 
     async def terminate(self):
         self.logins.clear()
@@ -92,7 +94,7 @@ class VaHelp(Star):
         await self.handle(event, command=False)
 
     async def handle(self, event: AstrMessageEvent, command: bool):
-        queried_at = datetime.now(ZoneInfo("Asia/Shanghai"))
+        queried_at = datetime.now(DAILY_SHOP_ZONE)
         sender = str(event.get_sender_id() or "")
         if not sender or sender == str(event.get_self_id()):
             return
@@ -158,12 +160,14 @@ class VaHelp(Star):
             async with self.accounts.lock:
                 self.logins.pop(owner, None)
                 await self.accounts.delete(owner)
-            return "已清除本人绑定、昵称、共享和监控设置。"
+            return "已清除本人绑定、昵称、共享、监控和商店推送设置。"
         if action in {"共享", "昵称"}:
             return await self.settings(owner, action, arg)
         if action == "监控":
             origin = event.unified_msg_origin if event.is_private_chat() else ""
             return await self.monitor.handle(owner, arg, origin)
+        if action == "商店推送":
+            return await self.shop_push_settings(owner, arg, event.unified_msg_origin)
         if action == "商店" and not arg:
             return await self.shop(event, target, target != owner, queried_at)
         if action in {"战绩", "锐评", "同步", "状态", "pk", "开一局"}:
@@ -249,11 +253,58 @@ class VaHelp(Star):
             await self.accounts.save(owner, account)
             return result
 
+    async def shop_push_settings(self, owner: str, action: str, origin: str) -> str:
+        if action not in {"", "状态", "开启", "关闭"}:
+            return "用法：/瓦 商店推送 开启、关闭或状态"
+        async with self.accounts.lock:
+            account = await self.accounts.require(owner)
+            if action in {"开启", "关闭"}:
+                account.daily_shop_origin = origin if action == "开启" else ""
+                await self.accounts.save(owner, account)
+            if account.daily_shop_origin:
+                return "商店推送已开启，每天北京时间 08:01 私聊发送今日商店。"
+            return "商店推送已关闭。发送 /瓦 商店推送 开启 可订阅。"
+
+    async def push_daily_shops(self):
+        queried_at = datetime.now(DAILY_SHOP_ZONE)
+        limit = asyncio.Semaphore(4)
+
+        async def push(key: str):
+            async with limit:
+                await self.push_daily_shop(key, queried_at)
+
+        keys = await self.accounts.daily_shop_subscribers()
+        await asyncio.gather(*(push(key) for key in keys))
+
+    async def push_daily_shop(self, key: str, queried_at: datetime):
+        try:
+            account = await self.accounts.load(key)
+            if not account or not account.daily_shop_origin:
+                return
+            skins = await fetch_shop(account.credentials, self.timeout)
+            image, text = await self.shop_content(account, skins, queried_at)
+            current = await self.accounts.load(key)
+            if (not current or current.daily_shop_origin != account.daily_shop_origin
+                    or current.credentials != account.credentials):
+                return
+            await send_card(partial(self.context.send_message, current.daily_shop_origin), image, text)
+        except LoginExpired:
+            return
+        except Exception as error:
+            logger.warning("瓦助手每日商店推送失败（%s）", type(error).__name__)
+
     async def shop(self, event, target, other, queried_at: datetime):
         account = await self.accounts.require(target, other, shop=True)
         skins = await fetch_shop(account.credentials, self.timeout)
         if not skins:
             return "今日商店暂无商品。"
+        image, text = await self.shop_content(account, skins, queried_at)
+        await self.accounts.validate(target, account, other, shop=True)
+        await send_card(event.send, image, text)
+
+    async def shop_content(self, account: Account, skins: list[Skin], queried_at: datetime) -> tuple[bytes, str]:
+        if not skins:
+            return b"", "今日商店暂无商品。"
         name = account.profile.name if account.profile else ""
         if not name:
             try:
@@ -267,8 +318,7 @@ class VaHelp(Star):
         except Exception as error:
             logger.warning("商店图片生成失败（%s）", type(error).__name__)
             image = b""
-        await self.accounts.validate(target, account, other, shop=True)
-        await send_card(event, image, f"{queried_at:%Y-%m-%d %H:%M} 每日商店  {name}\n{skin_list(skins)}")
+        return image, f"{queried_at:%Y-%m-%d %H:%M} 每日商店  {name}\n{skin_list(skins)}"
 
     async def career(self, event, action, target, other, count):
         account = await self.accounts.require(target, other)
@@ -308,7 +358,7 @@ class VaHelp(Star):
             logger.warning("战报图片生成失败（%s）", type(error).__name__)
             image = b""
         await self.accounts.validate(target, account, other)
-        await send_card(event, image, report_text(profile, stats, analysis))
+        await send_card(event.send, image, report_text(profile, stats, analysis))
 
     async def duel(self, event, owner, target):
         accounts = [await self.accounts.require(owner), await self.accounts.require(target, True)]
