@@ -28,6 +28,12 @@ class LoginExpired(ShopError):
     pass
 
 
+class ShopResponseError(ShopError):
+    def __init__(self, code: str):
+        super().__init__("商店接口查询失败，请稍后重试。")
+        self.code = code if len(code) <= 12 and code.isascii() and code.isdecimal() else "未知"
+
+
 @dataclass(frozen=True)
 class Credentials:
     user_id: str
@@ -133,7 +139,7 @@ def parse_shop(result: dict) -> list[Skin]:
     ):
         raise LoginExpired("登录已失效，请私聊机器人重新发送 /瓦 绑定。")
     if code != "0":
-        raise ShopError("商店接口查询失败，请稍后重试。")
+        raise ShopResponseError(code)
     data = result["data"]
     if isinstance(data, list):
         data = data[0] if data else None
@@ -155,7 +161,7 @@ def parse_shop(result: dict) -> list[Skin]:
     ]
 
 
-async def fetch_shop(auth: Credentials, timeout: int = 8) -> list[Skin]:
+async def fetch_shop(auth: Credentials, timeout: int = 8, *, retry_api_errors: bool = False) -> list[Skin]:
     cookie = account_cookie(auth)
     async with client(timeout=timeout) as session:
         for attempt in range(3):
@@ -163,6 +169,10 @@ async def fetch_shop(auth: Credentials, timeout: int = 8) -> list[Skin]:
                 result = await app_post(session, "/go/mlol_store/agame/user_store",
                                         {"_t": int(time.time())}, cookie=cookie)
                 return parse_shop(result)
+            except ShopResponseError:
+                if not retry_api_errors or attempt == 2:
+                    raise
+                await asyncio.sleep(15 * (attempt + 1))
             except (aiohttp.ClientError, TimeoutError):
                 if attempt == 2:
                     raise ShopError("商店连接失败，请稍后重试。") from None

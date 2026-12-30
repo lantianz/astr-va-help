@@ -17,7 +17,7 @@ from .valorant.assistant import Assistant, comparison, simulate
 from .valorant.cards import shop_card
 from .valorant.career import DEFAULT_MATCHES, MAX_MATCHES, load_career, summarize
 from .valorant.chart import render_report
-from .valorant.client import LoginExpired, ShopError, Skin, client, fetch_shop
+from .valorant.client import LoginExpired, ShopError, ShopResponseError, Skin, client, fetch_shop
 from .valorant.intent import COMMANDS, HELP, Conversation, bot_identity, mentions, parse_command, plain_text
 from .valorant.login import LOGIN_MODES, QQ_CALLBACK, QR_SECONDS, QQLogin, WeChatLogin
 from .valorant.report import compact_summary, profile_status, report_text
@@ -26,15 +26,17 @@ READ_ACTIONS = {"状态", "战绩", "锐评", "商店", "pk"}
 PRIVATE_ACTIONS = {"绑定", "同步", "解绑", "共享", "商店推送"}
 
 
-async def send_card(send: Callable[[MessageChain], Awaitable[bool | None]], image: bytes, fallback: str):
+async def send_card(send: Callable[[MessageChain], Awaitable[bool | None]], image: bytes, fallback: str) -> bool:
     if image:
         try:
             if await send(MessageChain([Image.fromBytes(image)])) is not False:
-                return
+                return True
         except Exception as error:
             logger.warning("瓦助手图片发送失败（%s）", type(error).__name__)
     if await send(MessageChain().message(fallback)) is False:
         logger.warning("瓦助手消息发送失败，未找到对应的消息平台。")
+        return False
+    return True
 
 
 class VaHelp(Star):
@@ -277,21 +279,42 @@ class VaHelp(Star):
         await asyncio.gather(*(push(key) for key in keys))
 
     async def push_daily_shop(self, key: str, queried_at: datetime):
+        account = None
+        failure = "今日商店推送失败，请稍后发送 /瓦 商店 手动查询。"
         try:
             account = await self.accounts.load(key)
             if not account or not account.daily_shop_origin:
                 return
-            skins = await fetch_shop(account.credentials, self.timeout)
+            skins = await fetch_shop(account.credentials, self.timeout, retry_api_errors=True)
             image, text = await self.shop_content(account, skins, queried_at)
-            current = await self.accounts.load(key)
-            if (not current or current.daily_shop_origin != account.daily_shop_origin
-                    or current.credentials != account.credentials):
+            origin = await self.current_shop_push_origin(key, account)
+            if not origin or await send_card(partial(self.context.send_message, origin), image, text):
                 return
-            await send_card(partial(self.context.send_message, current.daily_shop_origin), image, text)
         except LoginExpired:
-            return
+            logger.info("瓦助手跳过每日商店推送，掌瓦登录已过期。")
+            failure = "今日商店推送失败，掌瓦登录已过期，请私聊发送 /瓦 绑定 重新扫码。"
+        except ShopResponseError as error:
+            logger.warning("瓦助手每日商店推送失败，商店接口返回错误（结果码 %s）", error.code)
+        except ShopError as error:
+            logger.warning("瓦助手每日商店推送失败（%s）", error)
         except Exception as error:
             logger.warning("瓦助手每日商店推送失败（%s）", type(error).__name__)
+
+        if not account or not account.daily_shop_origin:
+            return
+        try:
+            origin = await self.current_shop_push_origin(key, account)
+            if origin and not await self.context.send_message(origin, MessageChain().message(failure)):
+                logger.warning("瓦助手商店推送失败通知未发出，未找到对应的消息平台。")
+        except Exception as error:
+            logger.warning("瓦助手商店推送失败通知未发出（%s）", type(error).__name__)
+
+    async def current_shop_push_origin(self, key: str, account: Account) -> str:
+        current = await self.accounts.load(key)
+        if (current and current.daily_shop_origin == account.daily_shop_origin
+                and current.credentials == account.credentials):
+            return current.daily_shop_origin
+        return ""
 
     async def shop(self, event, target, other, queried_at: datetime):
         account = await self.accounts.require(target, other, shop=True)
