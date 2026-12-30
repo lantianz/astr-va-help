@@ -56,7 +56,7 @@ class CatalogSkin:
 
 
 _catalog: dict[str, CatalogSkin] = {}
-_symbols: dict[str, Image.Image | None] = {}
+_symbols: dict[str, Image.Image] = {}
 _catalog_refresh_at = 0.0
 _catalog_lock = asyncio.Lock()
 
@@ -160,8 +160,9 @@ async def load_symbol(session: aiohttp.ClientSession, key: str):
         async with asyncio.timeout(2):
             icon = await thumbnail(session, url, from_catalog=True)
     except TimeoutError:
-        icon = None
-    _symbols[key] = icon
+        return
+    if icon is not None:
+        _symbols[key] = icon
 
 
 async def refresh_tiers(session: aiohttp.ClientSession):
