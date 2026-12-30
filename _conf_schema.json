@@ -2,6 +2,16 @@
   "default_login_mode": {"description": "默认扫码方式", "type": "string", "options": ["qq", "wx"], "default": "qq"},
   "monitor_time": {"description": "每日商店监控时间（HH:MM）", "type": "string", "default": "08:01"},
   "timezone": {"description": "监控时区", "type": "string", "default": "Asia/Shanghai"},
+  "daily_shop_push": {
+    "description": "每日商店推送设置",
+    "type": "dict",
+    "default": {"time": "08:01", "retry_count": 2, "retry_interval": 15},
+    "template_schema": {
+      "time": {"description": "推送时间（北京时间 HH:MM）", "type": "string", "default": "08:01"},
+      "retry_count": {"description": "失败重试次数（0 次表示只查询一次）", "type": "int", "default": 2},
+      "retry_interval": {"description": "两次查询之间的重试间隔（秒）", "type": "int", "default": 15}
+    }
+  },
   "semantic": {"description": "识别自然语言请求", "type": "bool", "default": true},
   "provider": {"description": "语义识别及分析模型 ID，留空使用当前会话模型", "type": "string", "default": "", "_special": "select_provider"},
   "vision_provider": {"description": "自动识图模型 ID，留空仅用 /瓦 识图 主动调用会话模型", "type": "string", "default": "", "_special": "select_provider"},

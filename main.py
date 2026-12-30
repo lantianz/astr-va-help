@@ -264,7 +264,7 @@ class VaHelp(Star):
                 account.daily_shop_origin = origin if action == "开启" else ""
                 await self.accounts.save(owner, account)
             if account.daily_shop_origin:
-                return "商店推送已开启，每天北京时间 08:01 私聊发送今日商店。"
+                return f"商店推送已开启，每天北京时间 {self.monitor.push_time} 开始查询并私聊发送今日商店。"
             return "商店推送已关闭。发送 /瓦 商店推送 开启 可订阅。"
 
     async def push_daily_shops(self):
@@ -285,7 +285,10 @@ class VaHelp(Star):
             account = await self.accounts.load(key)
             if not account or not account.daily_shop_origin:
                 return
-            skins = await fetch_shop(account.credentials, self.timeout, retry_api_errors=True)
+            skins = await fetch_shop(
+                account.credentials, self.timeout, retry_count=self.monitor.push_retry_count,
+                retry_interval=self.monitor.push_retry_interval,
+            )
             image, text = await self.shop_content(account, skins, queried_at)
             origin = await self.current_shop_push_origin(key, account)
             if not origin or await send_card(partial(self.context.send_message, origin), image, text):

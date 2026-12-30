@@ -20,6 +20,7 @@ from .client import Credentials, LoginExpired, ShopError, Skin, fetch_shop
 NEED_LOGIN = "请先私聊机器人发送 /瓦 绑定，微信区使用 /瓦 绑定微信。"
 MONITOR_HELP = "/瓦 监控 添加或删除 皮肤名\n/瓦 监控 列表、查询、开启或关闭"
 DAILY_SHOP_ZONE = ZoneInfo("Asia/Shanghai")
+CLOCK_TIME = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
 
 
 def identity(*parts: str) -> str:
@@ -133,13 +134,29 @@ class Monitor:
         self.timeout = timeout
         self.time = config.get("monitor_time", "08:01")
         self.zone = config.get("timezone", "Asia/Shanghai")
+        push = config.get("daily_shop_push")
+        if not isinstance(push, dict):
+            push = {}
+        self.push_time = push.get("time", "08:01")
+        if not isinstance(self.push_time, str) or not CLOCK_TIME.fullmatch(self.push_time):
+            logger.warning("瓦助手商店推送时间格式有误，使用默认时间 08:01。")
+            self.push_time = "08:01"
+        self.push_retry_count = push.get("retry_count", 2)
+        if type(self.push_retry_count) is not int or self.push_retry_count < 0:
+            logger.warning("瓦助手商店推送重试次数无效，使用默认值 2。")
+            self.push_retry_count = 2
+        self.push_retry_interval = push.get("retry_interval", 15)
+        if type(self.push_retry_interval) is not int or self.push_retry_interval < 0:
+            logger.warning("瓦助手商店推送重试间隔无效，使用默认值 15 秒。")
+            self.push_retry_interval = 15
         self.scheduler = None
 
     def start(self, push_daily_shops: Callable[[], Coroutine[None, None, None]]):
         self.scheduler = AsyncIOScheduler(timezone=DAILY_SHOP_ZONE)
-        self.scheduler.add_job(push_daily_shops, "cron", hour=8, minute=1, misfire_grace_time=60)
+        hour, minute = map(int, self.push_time.split(":"))
+        self.scheduler.add_job(push_daily_shops, "cron", hour=hour, minute=minute, misfire_grace_time=60)
         try:
-            if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", self.time):
+            if not CLOCK_TIME.fullmatch(self.time):
                 raise ValueError
             timezone = ZoneInfo(self.zone)
         except (TypeError, ValueError, ZoneInfoNotFoundError):

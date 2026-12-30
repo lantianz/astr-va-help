@@ -161,19 +161,20 @@ def parse_shop(result: dict) -> list[Skin]:
     ]
 
 
-async def fetch_shop(auth: Credentials, timeout: int = 8, *, retry_api_errors: bool = False) -> list[Skin]:
+async def fetch_shop(
+    auth: Credentials, timeout: int = 8, *, retry_count: int = 2, retry_interval: int | None = None,
+) -> list[Skin]:
     cookie = account_cookie(auth)
     async with client(timeout=timeout) as session:
-        for attempt in range(3):
+        for attempt in range(retry_count + 1):
             try:
                 result = await app_post(session, "/go/mlol_store/agame/user_store",
                                         {"_t": int(time.time())}, cookie=cookie)
                 return parse_shop(result)
             except ShopResponseError:
-                if not retry_api_errors or attempt == 2:
+                if retry_interval is None or attempt == retry_count:
                     raise
-                await asyncio.sleep(15 * (attempt + 1))
             except (aiohttp.ClientError, TimeoutError):
-                if attempt == 2:
+                if attempt == retry_count:
                     raise ShopError("商店连接失败，请稍后重试。") from None
-                await asyncio.sleep(1)
+            await asyncio.sleep(1 if retry_interval is None else retry_interval)
