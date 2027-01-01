@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import aiohttp
@@ -12,6 +12,8 @@ import aiohttp
 MVAL = "https://app.mval.qq.com"
 QQ_APP_ID = "102061775"
 WX_APP_ID = "wxcbb49f1f39656c2a"
+AUTH_ZONE = "?source_game_zone=agame&game_zone=agame"
+LOGIN_EXPIRED_MESSAGE = "登录已失效，请私聊机器人重新发送 /瓦 绑定。"
 WEBVIEW = (
     "Mozilla/5.0 (Linux; Android 12; 23117RK66C Build/V417IR; wv) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/101.0.4951.61 "
@@ -42,6 +44,11 @@ class Credentials:
     openid: str = ""
     uin: str = ""
     access_token: str = ""
+    client_ticket: str = ""
+    temporary_ticket: str = ""
+    session_key: str = ""
+    refresh_at: int = 0
+    refresh_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,16 +77,19 @@ async def read_image(response: aiohttp.ClientResponse, limit: int) -> bytes:
 
 
 async def app_post(
-    session: aiohttp.ClientSession, path: str, payload: dict, *, cookie: str = ""
+    session: aiohttp.ClientSession, path: str, payload: dict, *, cookie: str = "",
+    response_cookies: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     headers = {"User-Agent": APP_AGENT, "Accept": "application/json", "GH-HEADER": "1-2-105-160-0"}
     if cookie:
         headers["Cookie"] = cookie
     async with session.post(MVAL + path, headers=headers, json=payload, allow_redirects=False) as response:
         if response.status in (401, 403) and cookie and "/go/auth/" not in path:
-            raise LoginExpired("登录已失效，请私聊机器人重新发送 /瓦 绑定。")
+            raise LoginExpired(LOGIN_EXPIRED_MESSAGE)
         response.raise_for_status()
         result = await response.json(content_type=None)
+        if response_cookies is not None:
+            response_cookies.update((name, item.value) for name, item in response.cookies.items())
     if not isinstance(result, dict):
         raise ValueError("Expected an object from the game API")
     return result
@@ -112,9 +122,12 @@ def credentials_from(
     ticket = info.get("wt")
     if not user_id or not isinstance(ticket, str) or not ticket:
         raise ShopError("游戏接口未返回有效登录凭证，请重新扫码。")
+    client_ticket = info.get("ct")
+    client_ticket = client_ticket if isinstance(client_ticket, str) else ""
     return Credentials(
         str(user_id), ticket, mode, openid or str(info.get("openid") or ""),
         str(info.get("uin") or ""), access_token or str(info.get("access_token") or ""),
+        client_ticket=client_ticket, refresh_at=renewal_time(info) if client_ticket else 0,
     )
 
 
@@ -126,9 +139,82 @@ def account_cookie(auth: Credentials, *, include_access_token: bool = False) -> 
         values.update({"uin": f"o{auth.uin or '0'}", "appid": QQ_APP_ID, "acctype": "qc"})
     else:
         values.update({"appid": WX_APP_ID, "acctype": "wx"})
+    if auth.temporary_ticket:
+        values["ctt"] = auth.temporary_ticket
+    if auth.session_key:
+        values["sk"] = auth.session_key
     if any(any(char in value for char in ";\r\n") for value in values.values()):
         raise ShopError("登录凭证格式异常，请重新扫码。")
     return "; ".join(f"{key}={value}" for key, value in values.items())
+
+
+def renewal_time(info: dict) -> int:
+    try:
+        span = int(info.get("refresh_wt_span") or 1800)
+    except (TypeError, ValueError, OverflowError):
+        span = 1800
+    return int(time.time()) + max(300, span * 2 // 3)
+
+
+async def renewal_post(
+    session: aiohttp.ClientSession, path: str, auth: Credentials, payload: dict,
+    response_cookies: dict[str, str] | None = None,
+) -> dict:
+    unavailable = "掌瓦登录续期暂时失败，请稍后重试。"
+    try:
+        result = await app_post(
+            session, f"/go/auth/{path}{AUTH_ZONE}", payload,
+            cookie=account_cookie(auth, include_access_token=True), response_cookies=response_cookies,
+        )
+    except aiohttp.ClientResponseError as error:
+        if error.status in (401, 403):
+            raise LoginExpired(LOGIN_EXPIRED_MESSAGE) from None
+        raise ShopError(unavailable) from None
+    except (aiohttp.ClientError, TimeoutError, ValueError):
+        raise ShopError(unavailable) from None
+    statuses = [str(result[key]) for key in ("result", "ret") if result.get(key) is not None]
+    message = str(result.get("errMsg") or result.get("err_msg") or result.get("msg") or "").lower()
+    if any(code in {"1001", "1003", "999999"} for code in statuses) or any(
+        phrase in message for phrase in ("ticket expire", "auth web ticket fail", "登录失效")
+    ):
+        raise LoginExpired(LOGIN_EXPIRED_MESSAGE)
+    if not statuses or any(code != "0" for code in statuses):
+        raise ShopError(unavailable)
+    data = result.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+async def renew_client_ticket(session: aiohttp.ClientSession, auth: Credentials) -> Credentials:
+    cookies: dict[str, str] = {}
+    data = await renewal_post(session, "refresh_client_ticket", auth, {
+        "config_params": {"lang_type": 0}, "ct": auth.client_ticket, "user_id": auth.user_id,
+        "local_is_new_user": 0, "source_game_zone": "agame", "game_zone": "agame",
+    }, cookies)
+    info = data.get("ct_info", data)
+    if isinstance(info, dict):
+        client_ticket = info.get("ct")
+        ticket = cookies.get("tid") or info.get("wt")
+        if isinstance(client_ticket, str) and client_ticket and isinstance(ticket, str) and ticket:
+            return replace(auth, client_ticket=client_ticket, ticket=ticket,
+                           refresh_at=renewal_time(info), refresh_pending=True)
+    raise ShopError("掌瓦续期未返回有效票据，请稍后重试。")
+
+
+async def renew_access_token(session: aiohttp.ClientSession, auth: Credentials) -> Credentials:
+    cookies: dict[str, str] = {}
+    await renewal_post(session, "get_client_tmp_ticket", auth, {
+        "config_params": {"lang_type": 0}, "ct": auth.client_ticket,
+    }, cookies)
+    auth = replace(auth, temporary_ticket=cookies.get("ctt") or auth.temporary_ticket,
+                   session_key=cookies.get("sk") or auth.session_key)
+    data = await renewal_post(session, "refresh_third_token", auth, {
+        "type": "qc" if auth.mode == "qq" else "wx", "uuid": auth.user_id, "openid": auth.openid,
+        "source_game_zone": "agame", "game_zone": "agame",
+    })
+    token = data.get("access_token")
+    if not isinstance(token, str) or not token:
+        raise ShopError("掌瓦续期未返回有效令牌，请稍后重试。")
+    return replace(auth, access_token=token, refresh_pending=False)
 
 
 def parse_shop(result: dict) -> list[Skin]:
@@ -137,7 +223,7 @@ def parse_shop(result: dict) -> list[Skin]:
     if code in {"1001", "1003", "999999"} or any(
         fragment in message for fragment in ("ticket expire", "auth web ticket fail")
     ):
-        raise LoginExpired("登录已失效，请私聊机器人重新发送 /瓦 绑定。")
+        raise LoginExpired(LOGIN_EXPIRED_MESSAGE)
     if code != "0":
         raise ShopResponseError(code)
     data = result["data"]
@@ -164,7 +250,7 @@ def parse_shop(result: dict) -> list[Skin]:
 async def fetch_shop(
     auth: Credentials, timeout: int = 8, *, retry_count: int = 2, retry_interval: int | None = None,
 ) -> list[Skin]:
-    cookie = account_cookie(auth)
+    cookie = account_cookie(auth, include_access_token=bool(auth.temporary_ticket or auth.session_key))
     async with client(timeout=timeout) as session:
         for attempt in range(retry_count + 1):
             try:

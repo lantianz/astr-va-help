@@ -6,6 +6,7 @@ import re
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from functools import partial
+from uuid import uuid4
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
@@ -72,8 +73,9 @@ class VaHelp(Star):
         self.busy.add(key)
         try:
             account = await self.accounts.require(key)
-            profile, matches, details = await load_career(
-                account.credentials, DEFAULT_MATCHES, details=False, timeout=self.timeout,
+            profile, matches, details = await self.accounts.request(
+                key, account, partial(load_career, count=DEFAULT_MATCHES, details=False, timeout=self.timeout),
+                self.timeout,
             )
             await self.accounts.validate(key, account, False)
             return json.dumps({"tier": profile.tier, **summarize(matches, details)}, ensure_ascii=False)
@@ -221,6 +223,7 @@ class VaHelp(Star):
                 if not account or (account.credentials.user_id, account.credentials.mode) != (credentials.user_id, mode):
                     account = Account(credentials=credentials, nickname=(event.get_sender_name() or "玩家")[:16])
                 account.credentials = credentials
+                account.binding_id = uuid4().hex
                 await self.accounts.save(key, account)
             return "绑定成功。发送 /瓦 商店、/瓦 战绩 或 /瓦 帮助。私聊 /瓦 共享 商店 私密 可关闭商店共享。"
         except (TimeoutError, ShopError) as error:
@@ -285,11 +288,11 @@ class VaHelp(Star):
             account = await self.accounts.load(key)
             if not account or not account.daily_shop_origin:
                 return
-            skins = await fetch_shop(
-                account.credentials, self.timeout, retry_count=self.monitor.push_retry_count,
-                retry_interval=self.monitor.push_retry_interval,
+            skins = await self.accounts.request(
+                key, account, partial(fetch_shop, timeout=self.timeout, retry_count=self.monitor.push_retry_count,
+                                      retry_interval=self.monitor.push_retry_interval), self.timeout,
             )
-            image, text = await self.shop_content(account, skins, queried_at)
+            image, text = await self.shop_content(key, account, skins, queried_at)
             origin = await self.current_shop_push_origin(key, account)
             if not origin or await send_card(partial(self.context.send_message, origin), image, text):
                 return
@@ -315,27 +318,32 @@ class VaHelp(Star):
     async def current_shop_push_origin(self, key: str, account: Account) -> str:
         current = await self.accounts.load(key)
         if (current and current.daily_shop_origin == account.daily_shop_origin
-                and current.credentials == account.credentials):
+                and current.same_binding(account)):
             return current.daily_shop_origin
         return ""
 
     async def shop(self, event, target, other, queried_at: datetime):
         account = await self.accounts.require(target, other, shop=True)
-        skins = await fetch_shop(account.credentials, self.timeout)
+        skins = await self.accounts.request(
+            target, account, partial(fetch_shop, timeout=self.timeout), self.timeout, other=other, shop=True,
+        )
         if not skins:
             return "今日商店暂无商品。"
-        image, text = await self.shop_content(account, skins, queried_at)
+        image, text = await self.shop_content(target, account, skins, queried_at, other=other)
         await self.accounts.validate(target, account, other, shop=True)
         await send_card(event.send, image, text)
 
-    async def shop_content(self, account: Account, skins: list[Skin], queried_at: datetime) -> tuple[bytes, str]:
+    async def shop_content(
+        self, key: str, account: Account, skins: list[Skin], queried_at: datetime, *, other: bool = False,
+    ) -> tuple[bytes, str]:
         if not skins:
             return b"", "今日商店暂无商品。"
         name = account.profile.name if account.profile else ""
         if not name:
             try:
                 async with asyncio.timeout(4):
-                    profile, _, _ = await load_career(account.credentials, 0, timeout=self.timeout)
+                    current = await self.accounts.validate(key, account, other, shop=True)
+                    profile, _, _ = await load_career(current.credentials, 0, timeout=self.timeout)
                     name = profile.name
             except Exception as error:
                 logger.info("商店角色名暂不可用（%s）", type(error).__name__)
@@ -352,8 +360,9 @@ class VaHelp(Star):
             count = 20
         elif action == "状态":
             count = 0
-        profile, matches, details = await load_career(
-            account.credentials, count, details=action in {"战绩", "锐评"}, timeout=self.timeout,
+        profile, matches, details = await self.accounts.request(
+            target, account, partial(load_career, count=count, details=action in {"战绩", "锐评"},
+                                     timeout=self.timeout), self.timeout, other=other,
         )
         stats = summarize(matches, details)
         async with self.accounts.lock:
@@ -388,8 +397,11 @@ class VaHelp(Star):
 
     async def duel(self, event, owner, target):
         accounts = [await self.accounts.require(owner), await self.accounts.require(target, True)]
-        results = await asyncio.gather(*(load_career(account.credentials, DEFAULT_MATCHES, details=False,
-                                                    timeout=self.timeout) for account in accounts))
+        lookup = partial(load_career, count=DEFAULT_MATCHES, details=False, timeout=self.timeout)
+        results = await asyncio.gather(
+            self.accounts.request(owner, accounts[0], lookup, self.timeout),
+            self.accounts.request(target, accounts[1], lookup, self.timeout, other=True),
+        )
         players = []
         for account, (profile, matches, _) in zip(accounts, results, strict=True):
             if not matches:
